@@ -72,3 +72,19 @@ Precedence from lowest to highest: unchanged flag defaults, included/entry
 configuration files (existing order), environment, explicitly changed flags,
 and `Set`. Configuration files still control which files they include;
 environment variables do not redirect include discovery.
+
+Environment overlays validate the file layer independently of higher-priority
+flags/Set values. A scalar cannot replace a file object, while a JSON object
+can replace a scalar or deep-merge an existing object. Ambiguous logical
+paths (for example, a nested path targeting a different literal dotted key)
+are rejected; explicitly supply the literal key inside a JSON object instead.
+Repeated JSON keys, including case-insensitive duplicates, are rejected.
+A rejected file load or watched reload retains the last successful
+configuration; correcting the file permits the next reload.
+
+The pinned Viper version writes raw configuration values at TRACE, including
+successful merges. Environment loading therefore refuses to merge when that
+specific raw-value logger has an active output sink; leave it disabled
+(the library default). It never changes global logging settings. File-only
+loading is unaffected. Other application logging levels do not need to
+change.

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	jww "github.com/spf13/jwalterweatherman"
 )
 
 // Names use single underscores literally and double underscores as the path
@@ -122,6 +124,9 @@ func readEnvironment(prefix string, environ []string) (map[string]interface{}, e
 		current[parts[len(parts)-1]] = entry.value
 		seen[entry.key] = entry.name
 	}
+	if _, err := logicalEnvPaths(overlay); err != nil {
+		return nil, fmt.Errorf("invalid environment overlay: %w", err)
+	}
 	return overlay, nil
 }
 
@@ -129,18 +134,67 @@ func readEnvironment(prefix string, environ []string) (map[string]interface{}, e
 func decodeEnvJSON(raw string) (interface{}, error) {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
-	var value interface{}
-	if err := dec.Decode(&value); err != nil {
+	value, err := readEnvJSON(dec)
+	if err != nil {
 		return nil, err
 	}
-	if err := dec.Decode(new(interface{})); err != io.EOF {
+	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("trailing JSON data")
 	}
-	return normalizeEnvJSON(value)
+	return value, nil
 }
 
-func normalizeEnvJSON(value interface{}) (interface{}, error) {
-	switch value := value.(type) {
+// Read tokens instead of decoding straight into a map: encoding/json would
+// otherwise silently collapse repeated exact keys before validation.
+func readEnvJSON(dec *json.Decoder) (interface{}, error) {
+	token, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch value := token.(type) {
+	case json.Delim:
+		switch value {
+		case '{':
+			result := make(map[string]interface{})
+			for dec.More() {
+				keyToken, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := keyToken.(string)
+				if !ok {
+					return nil, fmt.Errorf("invalid JSON object key")
+				}
+				key = strings.ToLower(key)
+				if _, exists := result[key]; exists {
+					return nil, fmt.Errorf("duplicate JSON object key")
+				}
+				child, err := readEnvJSON(dec)
+				if err != nil {
+					return nil, err
+				}
+				result[key] = child
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return result, nil
+		case '[':
+			result := make([]interface{}, 0)
+			for dec.More() {
+				child, err := readEnvJSON(dec)
+				if err != nil {
+					return nil, err
+				}
+				result = append(result, child)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return result, nil
+		default:
+			return nil, fmt.Errorf("invalid JSON delimiter")
+		}
 	case json.Number:
 		if i, err := value.Int64(); err == nil {
 			return i, nil
@@ -149,60 +203,185 @@ func normalizeEnvJSON(value interface{}) (interface{}, error) {
 			return nil, fmt.Errorf("JSON integer outside int64 range")
 		}
 		return strconv.ParseFloat(string(value), 64)
-	case map[string]interface{}:
-		normalized := make(map[string]interface{}, len(value))
-		for key, child := range value {
-			lower := strings.ToLower(key)
-			if _, exists := normalized[lower]; exists {
-				return nil, fmt.Errorf("case-insensitive JSON key collision")
-			}
-			v, err := normalizeEnvJSON(child)
-			if err != nil {
-				return nil, err
-			}
-			normalized[lower] = v
-		}
-		return normalized, nil
-	case []interface{}:
-		for i, child := range value {
-			v, err := normalizeEnvJSON(child)
-			if err != nil {
-				return nil, err
-			}
-			value[i] = v
-		}
-		return value, nil
 	default:
 		return value, nil
 	}
 }
 
-// Viper's merge map API is the file layer, below changed flags and setters,
-// and deep-merges ordinary nested maps. Reject a scalar overwrite of a map:
-// Viper silently ignores this case, and its log may contain the value.
-func (s *config) mergeEnvironment(overlay map[string]interface{}) error {
-	var validate func(string, map[string]interface{}) error
-	validate = func(prefix string, values map[string]interface{}) error {
+type logicalEnvPath struct {
+	physical string
+	isMap    bool
+}
+
+// logicalEnvPaths permits a literal dotted key by itself but rejects alternate
+// object paths that Viper would resolve to the same logical setting, including
+// scalar ancestors such as {"a":"x","a.b":"y"}. NUL is reserved here solely
+// as an unambiguous physical path separator.
+func logicalEnvPaths(values map[string]interface{}) (map[string]logicalEnvPath, error) {
+	paths := make(map[string]logicalEnvPath)
+	var walk func(string, string, map[string]interface{}) error
+	walk = func(logical, physical string, values map[string]interface{}) error {
 		for key, value := range values {
-			path := prefix + key
-			if children, isMap := value.(map[string]interface{}); isMap {
-				if err := validate(path+".", children); err != nil {
-					return err
+			if strings.ContainsRune(key, 0) {
+				return fmt.Errorf("configuration key contains NUL")
+			}
+			for _, part := range strings.Split(key, ".") {
+				if part == "" {
+					return fmt.Errorf("configuration key contains an empty path segment")
 				}
-			} else {
-				switch s.v.Get(path).(type) {
-				case map[string]interface{}, map[interface{}]interface{}:
-					return fmt.Errorf("environment key %q cannot replace a configuration map with a scalar", path)
+			}
+			path := logical + key
+			rawPath := physical + key
+			children, isMap := value.(map[string]interface{})
+			if previous, exists := paths[path]; exists && previous.physical != rawPath {
+				return fmt.Errorf("ambiguous dotted configuration path")
+			}
+			paths[path] = logicalEnvPath{physical: rawPath, isMap: isMap}
+			if isMap {
+				if err := walk(path+".", rawPath+"\x00", children); err != nil {
+					return err
 				}
 			}
 		}
 		return nil
 	}
-	if err := validate("", overlay); err != nil {
+	if err := walk("", "", values); err != nil {
+		return nil, err
+	}
+	for key := range paths {
+		for i := strings.LastIndexByte(key, '.'); i >= 0; i = strings.LastIndexByte(key[:i], '.') {
+			if ancestor, ok := paths[key[:i]]; ok && !ancestor.isMap {
+				return nil, fmt.Errorf("scalar overlaps a dotted configuration path")
+			}
+		}
+	}
+	return paths, nil
+}
+
+// Validate the lower layers, not the effective Viper with flags and setters.
+// Every map-to-scalar mismatch must be rejected before passing the values to
+// Viper, whose merge routine otherwise logs both raw values and silently skips
+// the overwrite. A scalar-to-map replacement is explicitly allowed.
+func (s *config) validateEnvironment(overlay map[string]interface{}) error {
+	want, err := logicalEnvPaths(overlay)
+	if err != nil {
 		return err
 	}
-	if err := s.v.MergeConfigMap(overlay); err != nil {
+	existing := make(map[string]interface{})
+	for root := range overlay {
+		if value := s.lower.Get(root); value != nil {
+			existing[root] = value
+		}
+	}
+	have, err := logicalEnvPaths(existing)
+	if err != nil {
+		return fmt.Errorf("ambiguous file configuration for environment overlay: %w", err)
+	}
+	for path, target := range want {
+		// Only the outer key is used in diagnostics: JSON map keys can
+		// themselves be sensitive data inside an environment value.
+		root := strings.SplitN(path, ".", 2)[0]
+		if previous, ok := have[path]; ok {
+			if previous.physical != target.physical {
+				return fmt.Errorf("environment overlay for %q overlaps a literal dotted file key", root)
+			}
+			if previous.isMap && !target.isMap {
+				return fmt.Errorf("environment overlay for %q cannot replace a configuration map with a scalar", root)
+			}
+		} else if s.lower.Get(path) != nil {
+			// A raw top-level dotted key can be accessible through Viper even
+			// when the requested root has no physical map to inspect.
+			return fmt.Errorf("environment overlay for %q overlaps a literal dotted file key", root)
+		}
+	}
+	// Literal dotted root keys are absent from existing when Viper resolves
+	// a logical prefix only through a longest-match literal key. Reject
+	// overlaps rather than silently leaving the old file value in effect.
+	for _, fileKey := range s.lower.AllKeys() {
+		if _, known := have[fileKey]; known {
+			continue
+		}
+		for path, target := range want {
+			if fileKey == path || (!target.isMap && strings.HasPrefix(fileKey, path+".")) || strings.HasPrefix(path, fileKey+".") {
+				return fmt.Errorf("environment overlay overlaps a literal dotted file key")
+			}
+		}
+	}
+	// Also ensure the union introduces no new logical collision (for
+	// example, a new scalar foo next to an existing literal foo.bar).
+	combined := cloneEnvMap(existing)
+	mergeValidatedMaps(combined, overlay)
+	if _, err := logicalEnvPaths(combined); err != nil {
+		return fmt.Errorf("environment overlay introduces an ambiguous dotted path: %w", err)
+	}
+	return nil
+}
+
+func mergeValidatedMaps(dst, src map[string]interface{}) {
+	for key, value := range src {
+		children, sourceMap := value.(map[string]interface{})
+		target, targetMap := dst[key].(map[string]interface{})
+		if sourceMap && targetMap {
+			mergeValidatedMaps(target, children)
+		} else {
+			dst[key] = cloneEnvValue(value)
+		}
+	}
+}
+
+func cloneEnvMap(values map[string]interface{}) map[string]interface{} {
+	result := make(map[string]interface{}, len(values))
+	for key, value := range values {
+		result[key] = cloneEnvValue(value)
+	}
+	return result
+}
+
+func cloneEnvValue(value interface{}) interface{} {
+	switch value := value.(type) {
+	case map[string]interface{}:
+		return cloneEnvMap(value)
+	case []interface{}:
+		result := make([]interface{}, len(value))
+		for i, item := range value {
+			result[i] = cloneEnvValue(item)
+		}
+		return result
+	default:
+		return value
+	}
+}
+
+func (s *config) mergeEnvironment(overlay map[string]interface{}) error {
+	if len(overlay) == 0 {
+		return nil
+	}
+	if err := s.validateEnvironment(overlay); err != nil {
+		return fmt.Errorf("validate environment overlay: %w", err)
+	}
+	if err := ensureNoRawValueTrace(); err != nil {
+		return err
+	}
+	// Both maps have been validated against the lower-priority file layer.
+	// The pinned Viper's MergeConfigMap always returns nil after merging;
+	// keep errors contextual in case a future dependency changes that contract.
+	// Separate copies prevent shared mutable map/slice values across snapshots.
+	if err := s.lower.MergeConfigMap(cloneEnvMap(overlay)); err != nil {
+		return fmt.Errorf("merge lower environment configuration: %w", err)
+	}
+	if err := s.v.MergeConfigMap(cloneEnvMap(overlay)); err != nil {
 		return fmt.Errorf("merge environment configuration: %w", err)
+	}
+	s.hasEnvironment = true
+	return nil
+}
+
+// Viper v1.12 uses a process-global trace logger inside its merge routine,
+// including normal successful inserts. Refuse when TRACE has an active
+// output sink; never change another caller's global logging settings.
+func ensureNoRawValueTrace() error {
+	if jww.TRACE == nil || jww.TRACE.Writer() != io.Discard {
+		return fmt.Errorf("environment loading requires Viper raw-value trace logging to be disabled")
 	}
 	return nil
 }

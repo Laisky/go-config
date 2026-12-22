@@ -98,7 +98,11 @@ const defaultConfigFileName = "settings.yml"
 type config struct {
 	sync.RWMutex
 
-	v *viper.Viper
+	// v includes flags and explicit setters. lower contains only file and
+	// environment data, so validation is independent of higher priorities.
+	v              *viper.Viper
+	lower          *viper.Viper
+	hasEnvironment bool
 
 	watchOnce sync.Once
 }
@@ -119,7 +123,8 @@ var S = Shared
 // New new settings
 func New() Config {
 	return &config{
-		v: viper.New(),
+		v:     viper.New(),
+		lower: viper.New(),
 	}
 }
 
@@ -236,18 +241,80 @@ func (s *config) GetStringMapString(key string) map[string]string {
 	return s.v.GetStringMapString(key)
 }
 
+// stageFileConfig copies the Viper handles under the configuration lock, not
+// their live file maps. Before a staged merge, ReadConfig resets Viper's
+// file layer to a new map. The pinned Viper implementation keeps flags and
+// Set values in separate registries, which remain untouched during file
+// loading. This lets a successful load publish both new snapshots together
+// without rebinding flags or losing existing Set values.
+func (s *config) stageFileConfig() *config {
+	v, lower := *s.v, *s.lower
+	return &config{v: &v, lower: &lower, hasEnvironment: s.hasEnvironment}
+}
+
+func (s *config) readConfig(in io.Reader) error {
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return errors.Wrap(err, "read configuration")
+	}
+	if err = s.lower.ReadConfig(bytes.NewReader(data)); err != nil {
+		return errors.Wrap(err, "parse file configuration")
+	}
+	if err = s.v.ReadConfig(bytes.NewReader(data)); err != nil {
+		return errors.Wrap(err, "parse effective configuration")
+	}
+	s.hasEnvironment = false
+	return nil
+}
+
+func (s *config) mergeConfig(in io.Reader) error {
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return errors.Wrap(err, "read configuration to merge")
+	}
+	if s.hasEnvironment {
+		// Direct MergeConfig is also safe after injecting environment values:
+		// Viper's incompatible-map log includes the old target value.
+		if err = ensureNoRawValueTrace(); err != nil {
+			return err
+		}
+		incoming := *s.lower
+		if err = incoming.ReadConfig(bytes.NewReader(data)); err != nil {
+			return errors.Wrap(err, "parse configuration to merge")
+		}
+		for _, key := range incoming.AllKeys() {
+			switch s.lower.Get(key).(type) {
+			case map[string]interface{}, map[interface{}]interface{}:
+				return errors.New("cannot merge a scalar into a configuration map while an environment overlay is active")
+			}
+		}
+	}
+	if err = s.lower.MergeConfig(bytes.NewReader(data)); err != nil {
+		return errors.Wrap(err, "merge file configuration")
+	}
+	if err = s.v.MergeConfig(bytes.NewReader(data)); err != nil {
+		return errors.Wrap(err, "merge effective configuration")
+	}
+	return nil
+}
+
 func (s *config) ReadConfig(in io.Reader) error {
 	s.Lock()
 	defer s.Unlock()
 
-	return s.v.ReadConfig(in)
+	staged := s.stageFileConfig()
+	if err := staged.readConfig(in); err != nil {
+		return errors.Wrap(err, "read staged configuration")
+	}
+	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, staged.hasEnvironment
+	return nil
 }
 
 func (s *config) MergeConfig(in io.Reader) error {
 	s.Lock()
 	defer s.Unlock()
 
-	return s.v.MergeConfig(in)
+	return s.mergeConfig(in)
 }
 
 // LoadFromDir load settings from dir, default fname is `settings.yml`
@@ -389,6 +456,7 @@ func (s *config) LoadFromFile(entryFile string, opts ...Option) (err error) {
 	s.Lock()
 	defer s.Unlock()
 
+	staged := s.stageFileConfig()
 	logger := log.Shared.With(
 		zap.String("file", entryFile),
 		zap.Bool("include", opt.enableInclude),
@@ -406,24 +474,26 @@ RECUR_INCLUDE_LOOP:
 		}
 		defer gutils.SilentClose(fp)
 
-		s.v.SetConfigType(strings.TrimLeft(filepath.Ext(strings.TrimSuffix(curFpath, opt.encryptedSuffix)), "."))
+		configType := strings.TrimLeft(filepath.Ext(strings.TrimSuffix(curFpath, opt.encryptedSuffix)), ".")
+		staged.v.SetConfigType(configType)
+		staged.lower.SetConfigType(configType)
 		if isSettingsFileEncrypted(opt, curFpath) {
 			decrptReader, err := encrypt.NewAesReaderWrapper(fp, opt.aesKey)
 			if err != nil {
 				return err
 			}
 
-			if err = s.v.ReadConfig(decrptReader); err != nil {
+			if err = staged.readConfig(decrptReader); err != nil {
 				return errors.Wrapf(err, "load encrypted config from file `%s`", curFpath)
 			}
 		} else {
-			if err = s.v.ReadConfig(fp); err != nil {
+			if err = staged.readConfig(fp); err != nil {
 				return errors.Wrapf(err, "load config from file `%s`", curFpath)
 			}
 		}
 
 		_ = fp.Close()
-		if curFpath = s.v.GetString(settingsIncludeKey); curFpath == "" {
+		if curFpath = staged.v.GetString(settingsIncludeKey); curFpath == "" {
 			break
 		}
 
@@ -437,15 +507,17 @@ RECUR_INCLUDE_LOOP:
 		cfgFiles = append(cfgFiles, curFpath)
 	}
 
-	if err = s.loadConfigFiles(opt, cfgFiles); err != nil {
+	if err = staged.loadConfigFiles(opt, cfgFiles); err != nil {
 		return err
 	}
 
 	if envOverlay != nil {
-		if err = s.mergeEnvironment(envOverlay); err != nil {
+		if err = staged.mergeEnvironment(envOverlay); err != nil {
 			return errors.Wrap(err, "apply environment configuration")
 		}
 	}
+
+	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, staged.hasEnvironment
 
 	if opt.watchModify {
 		s.watch(opt, entryFile, cfgFiles, opts...)
@@ -474,11 +546,11 @@ func (s *config) loadConfigFiles(opt *option, cfgFiles []string) (err error) {
 					return err
 				}
 
-				if err = s.v.MergeConfig(encryptedFp); err != nil {
+				if err = s.mergeConfig(encryptedFp); err != nil {
 					return errors.Wrapf(err, "merge encrypted config file `%s`", filePath)
 				}
 			} else {
-				if err = s.v.MergeConfig(fp); err != nil {
+				if err = s.mergeConfig(fp); err != nil {
 					return errors.Wrapf(err, "merge config file `%s`", filePath)
 				}
 			}
@@ -506,6 +578,8 @@ func (s *config) LoadFromConfigServer(url, app, profile, label string) (err erro
 	if err = srv.Fetch(); err != nil {
 		return errors.Wrap(err, "try to fetch remote config got error")
 	}
+	s.Lock()
+	defer s.Unlock()
 	srv.Map(s.v.Set)
 
 	return nil
@@ -532,21 +606,31 @@ func (s *config) LoadFromConfigServerWithRawYaml(url, app, profile, label, key s
 		return errors.Errorf("can not load raw cfg with key `%s`", key)
 	}
 	log.Shared.Debug("load raw cfg", zap.String("raw", raw))
-	s.v.SetConfigType("yaml")
-	if err = s.v.ReadConfig(bytes.NewReader([]byte(raw))); err != nil {
+	s.Lock()
+	defer s.Unlock()
+
+	staged := s.stageFileConfig()
+	staged.v.SetConfigType("yaml")
+	staged.lower.SetConfigType("yaml")
+	if err = staged.readConfig(bytes.NewReader([]byte(raw))); err != nil {
 		return errors.Wrap(err, "try to load config file got error")
 	}
+	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, staged.hasEnvironment
 
 	return nil
 }
 
 // LoadSettings load settings file
 func (s *config) LoadSettings() {
-	s.RLock()
-	defer s.RUnlock()
+	s.Lock()
+	defer s.Unlock()
 
-	err := s.v.ReadInConfig() // Find and read the config file
-	if err != nil {           // Handle errors reading the config file
+	staged := s.stageFileConfig()
+	if err := staged.lower.ReadInConfig(); err != nil {
 		panic(errors.Errorf("fatal error config file: %s", err))
 	}
+	if err := staged.v.ReadInConfig(); err != nil {
+		panic(errors.Errorf("fatal error config file: %s", err))
+	}
+	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, false
 }
