@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -55,7 +56,39 @@ func LoadFromEnv(cfg Config, prefix string) error {
 	}
 	s.Lock()
 	defer s.Unlock()
-	return s.mergeEnvironment(overlay)
+	if len(overlay) == 0 {
+		return nil
+	}
+	if s.hasBorrowedMutation() {
+		return fmt.Errorf("environment loading requires explicit Set or a fresh file load after mutating a returned configuration value")
+	}
+	if err = ensureNoRawValueTrace(); err != nil {
+		return err
+	}
+	if err = s.validateEnvironment(overlay); err != nil {
+		return err
+	}
+	if !s.hasEnvironment && len(s.borrowed) != 0 {
+		if s.sourceOverflow {
+			return fmt.Errorf("reload the configuration with WithEnvPrefix before enabling environment loading after extensive legacy file merges")
+		}
+		staged, err := s.rebuildFileConfig()
+		if err != nil {
+			return err
+		}
+		if err = staged.mergeEnvironment(overlay); err != nil {
+			return err
+		}
+		s.publish(staged)
+		return nil
+	}
+	combined := cloneEnvMap(s.environment)
+	mergeValidatedMaps(combined, overlay)
+	if err := s.applyEnvironment(overlay); err != nil {
+		return err
+	}
+	s.environment = combined
+	return nil
 }
 
 func readEnvironment(prefix string, environ []string) (map[string]interface{}, error) {
@@ -348,7 +381,38 @@ func cloneEnvValue(value interface{}) interface{} {
 		}
 		return result
 	default:
-		return value
+		rv := reflect.ValueOf(value)
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.IsNil() {
+				return value
+			}
+			cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+			iterator := rv.MapRange()
+			for iterator.Next() {
+				v := cloneEnvValue(iterator.Value().Interface())
+				if v == nil {
+					cp.SetMapIndex(iterator.Key(), reflect.Zero(rv.Type().Elem()))
+				} else {
+					cp.SetMapIndex(iterator.Key(), reflect.ValueOf(v))
+				}
+			}
+			return cp.Interface()
+		case reflect.Slice:
+			if rv.IsNil() {
+				return value
+			}
+			cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				v := cloneEnvValue(rv.Index(i).Interface())
+				if v != nil {
+					cp.Index(i).Set(reflect.ValueOf(v))
+				}
+			}
+			return cp.Interface()
+		default:
+			return value
+		}
 	}
 }
 
@@ -362,6 +426,10 @@ func (s *config) mergeEnvironment(overlay map[string]interface{}) error {
 	if err := ensureNoRawValueTrace(); err != nil {
 		return err
 	}
+	return s.applyEnvironment(overlay)
+}
+
+func (s *config) applyEnvironment(overlay map[string]interface{}) error {
 	// Both maps have been validated against the lower-priority file layer.
 	// The pinned Viper's MergeConfigMap always returns nil after merging;
 	// keep errors contextual in case a future dependency changes that contract.
@@ -373,6 +441,9 @@ func (s *config) mergeEnvironment(overlay map[string]interface{}) error {
 		return fmt.Errorf("merge environment configuration: %w", err)
 	}
 	s.hasEnvironment = true
+	s.environment = cloneEnvMap(overlay)
+	s.sources = nil
+	s.sourceBytes, s.sourceOverflow = 0, false
 	return nil
 }
 

@@ -71,7 +71,22 @@ successful watched file reload.
 Precedence from lowest to highest: unchanged flag defaults, included/entry
 configuration files (existing order), environment, explicitly changed flags,
 and `Set`. Configuration files still control which files they include;
-environment variables do not redirect include discovery.
+environment variables do not redirect include discovery. Public MergeConfig
+keeps the last accepted environment snapshot at its higher priority. Explicit
+ReadConfig or a file reload without WithEnvPrefix starts a new file snapshot.
+
+Legacy file-only map/slice getters continue exposing mutable values. When
+switching an existing configuration to environment loading, use Set for
+runtime changes, or explicitly reload the file before applying environment
+variables if a previously returned map or slice has been edited. A mutated
+borrowed value is rejected rather than silently lost or merged with secrets.
+After environment loading, getters and decoding return detached maps/slices;
+use Set to change configuration explicitly. To detach existing borrowed
+references, standalone LoadFromEnv can replay up to 128 legacy file inputs
+or 16 MiB of original configuration input (whichever comes first).
+Configurations exceeding this bound can use a fresh LoadFromFile with
+WithEnvPrefix instead. Environment mode retains no raw file history, and
+subsequent merges do not replay prior inputs.
 
 Environment overlays validate the file layer independently of higher-priority
 flags/Set values. A scalar cannot replace a file object, while a JSON object

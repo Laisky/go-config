@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/Laisky/go-utils/v3/log"
 	zap "github.com/Laisky/zap"
 	"github.com/fsnotify/fsnotify"
+	"github.com/mitchellh/mapstructure"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 )
@@ -103,6 +105,13 @@ type config struct {
 	v              *viper.Viper
 	lower          *viper.Viper
 	hasEnvironment bool
+	environment    map[string]interface{}
+	sources        []fileSource
+	sourceBytes    int
+	sourceOverflow bool
+	borrowed       map[string]borrowedValue
+	borrowedDirty  bool
+	configType     string
 
 	watchOnce sync.Once
 }
@@ -138,10 +147,10 @@ func (s *config) BindPFlags(p *pflag.FlagSet) error {
 
 // Get get setting by key
 func (s *config) Get(key string) interface{} {
-	s.RLock()
-	defer s.RUnlock()
+	s.Lock()
+	defer s.Unlock()
 
-	return s.v.Get(key)
+	return s.borrow("get:"+key, s.v.Get(key))
 }
 
 // GetString get setting by key
@@ -154,10 +163,10 @@ func (s *config) GetString(key string) string {
 
 // GetStringSlice get setting by key
 func (s *config) GetStringSlice(key string) []string {
-	s.RLock()
-	defer s.RUnlock()
+	s.Lock()
+	defer s.Unlock()
 
-	return s.v.GetStringSlice(key)
+	return s.borrow("slice:"+key, s.v.GetStringSlice(key)).([]string)
 }
 
 // GetBool get setting by key
@@ -211,34 +220,146 @@ func (s *config) IsSet(key string) bool {
 // Unmarshal unmarshals the config into a Struct. Make sure that the tags
 // on the fields of the structure are properly set.
 func (s *config) Unmarshal(obj interface{}) error {
-	s.RLock()
-	defer s.RUnlock()
-
-	return s.v.Unmarshal(obj)
+	s.Lock()
+	defer s.Unlock()
+	return s.v.Unmarshal(obj, s.decodeSnapshot("unmarshal"))
 }
 
 // UnmarshalKey takes a single key and unmarshals it into a Struct.
 func (s *config) UnmarshalKey(key string, obj interface{}) error {
-	s.RLock()
-	defer s.RUnlock()
-
-	return s.v.UnmarshalKey(key, obj)
+	s.Lock()
+	defer s.Unlock()
+	return s.v.UnmarshalKey(key, obj, s.decodeSnapshot("unmarshal-key:"+key))
 }
 
 // GetStringMap return map contains interface
 func (s *config) GetStringMap(key string) map[string]interface{} {
-	s.RLock()
-	defer s.RUnlock()
+	s.Lock()
+	defer s.Unlock()
 
-	return s.v.GetStringMap(key)
+	return s.borrow("map:"+key, s.v.GetStringMap(key)).(map[string]interface{})
 }
 
 // GetStringMapString return map contains strings
 func (s *config) GetStringMapString(key string) map[string]string {
-	s.RLock()
-	defer s.RUnlock()
+	s.Lock()
+	defer s.Unlock()
+	return s.borrow("string-map:"+key, s.v.GetStringMapString(key)).(map[string]string)
+}
 
-	return s.v.GetStringMapString(key)
+type fileSource struct {
+	data   []byte
+	format string
+}
+type borrowedValue struct{ live, snapshot interface{} }
+
+// Legacy file-only callers may mutate returned maps and slices. Preserve that
+// behavior, but never publish an env snapshot built from stale file data.
+func (s *config) borrow(key string, value interface{}) interface{} {
+	switch reflect.ValueOf(value).Kind() {
+	case reflect.Map, reflect.Slice:
+		if s.hasEnvironment {
+			return cloneEnvValue(value)
+		}
+		if s.borrowed == nil {
+			s.borrowed = make(map[string]borrowedValue)
+		}
+		if _, ok := s.borrowed[key]; !ok {
+			s.borrowed[key] = borrowedValue{value, cloneEnvValue(value)}
+		}
+	}
+	return value
+}
+
+// Match Viper's standard decode hooks, adding only snapshot isolation before
+// mapstructure can return an interface containing a mutable input object.
+func (s *config) decodeSnapshot(key string) viper.DecoderConfigOption {
+	first := true
+	snapshot := func(_, _ reflect.Type, input interface{}) (interface{}, error) {
+		if first {
+			first = false
+			return s.borrow(key, input), nil
+		}
+		return input, nil
+	}
+	return viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
+		snapshot,
+		mapstructure.StringToTimeDurationHookFunc(),
+		mapstructure.StringToSliceHookFunc(","),
+	))
+}
+
+func (s *config) hasBorrowedMutation() bool {
+	if s.borrowedDirty {
+		return true
+	}
+	for _, ref := range s.borrowed {
+		if !reflect.DeepEqual(ref.live, ref.snapshot) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *config) setConfigType(format string) {
+	s.configType = format
+	s.v.SetConfigType(format)
+	s.lower.SetConfigType(format)
+}
+func (s *config) publish(staged *config) {
+	s.v, s.lower = staged.v, staged.lower
+	s.environment, s.hasEnvironment = staged.environment, staged.hasEnvironment
+	s.sources, s.configType = staged.sources, staged.configType
+	s.sourceBytes, s.sourceOverflow = staged.sourceBytes, staged.sourceOverflow
+	s.borrowed = nil
+	s.borrowedDirty = false
+}
+
+// A bounded replay log is only used on first transition from legacy
+// file-only mode with borrowed mutable references. Environment mode never
+// retains file input bytes, and repeated MergeConfig does not replay history.
+const maxLegacyReplayBytes = 16 << 20
+const maxLegacyReplaySources = 128
+
+func (s *config) rememberSource(data []byte) {
+	if s.hasEnvironment || s.sourceOverflow {
+		return
+	}
+	if len(s.sources) == maxLegacyReplaySources || len(data) > maxLegacyReplayBytes-s.sourceBytes {
+		s.sources = nil
+		s.sourceBytes = 0
+		s.sourceOverflow = true
+		return
+	}
+	s.sources = append(s.sources, fileSource{data: data, format: s.configType})
+	s.sourceBytes += len(data)
+}
+
+// Recreate Viper's file maps using exactly the original inputs, without
+// serializing through AllSettings (which flattens literal dotted keys and
+// drops empty maps). No old mutable getter alias can reach the new snapshot.
+func (s *config) rebuildFileConfig() (*config, error) {
+	staged := s.stageFileConfig()
+	if len(s.sources) == 0 {
+		if err := staged.readConfig(bytes.NewReader(nil)); err != nil {
+			return nil, err
+		}
+	} else {
+		for i, src := range s.sources {
+			staged.setConfigType(src.format)
+			var err error
+			if i == 0 {
+				err = staged.readConfig(bytes.NewReader(src.data))
+			} else {
+				err = staged.mergeConfig(bytes.NewReader(src.data))
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	staged.setConfigType(s.configType)
+	return staged, nil
 }
 
 // stageFileConfig copies the Viper handles under the configuration lock, not
@@ -249,7 +370,7 @@ func (s *config) GetStringMapString(key string) map[string]string {
 // without rebinding flags or losing existing Set values.
 func (s *config) stageFileConfig() *config {
 	v, lower := *s.v, *s.lower
-	return &config{v: &v, lower: &lower, hasEnvironment: s.hasEnvironment}
+	return &config{v: &v, lower: &lower, hasEnvironment: s.hasEnvironment, environment: s.environment, sources: append([]fileSource(nil), s.sources...), sourceBytes: s.sourceBytes, sourceOverflow: s.sourceOverflow, configType: s.configType}
 }
 
 func (s *config) readConfig(in io.Reader) error {
@@ -264,6 +385,12 @@ func (s *config) readConfig(in io.Reader) error {
 		return errors.Wrap(err, "parse effective configuration")
 	}
 	s.hasEnvironment = false
+	s.environment = nil
+	s.sources = nil
+	s.sourceBytes, s.sourceOverflow = 0, false
+	s.rememberSource(data)
+	s.borrowed = nil
+	s.borrowedDirty = false
 	return nil
 }
 
@@ -272,29 +399,14 @@ func (s *config) mergeConfig(in io.Reader) error {
 	if err != nil {
 		return errors.Wrap(err, "read configuration to merge")
 	}
-	if s.hasEnvironment {
-		// Direct MergeConfig is also safe after injecting environment values:
-		// Viper's incompatible-map log includes the old target value.
-		if err = ensureNoRawValueTrace(); err != nil {
-			return err
-		}
-		incoming := *s.lower
-		if err = incoming.ReadConfig(bytes.NewReader(data)); err != nil {
-			return errors.Wrap(err, "parse configuration to merge")
-		}
-		for _, key := range incoming.AllKeys() {
-			switch s.lower.Get(key).(type) {
-			case map[string]interface{}, map[interface{}]interface{}:
-				return errors.New("cannot merge a scalar into a configuration map while an environment overlay is active")
-			}
-		}
-	}
+
 	if err = s.lower.MergeConfig(bytes.NewReader(data)); err != nil {
 		return errors.Wrap(err, "merge file configuration")
 	}
 	if err = s.v.MergeConfig(bytes.NewReader(data)); err != nil {
 		return errors.Wrap(err, "merge effective configuration")
 	}
+	s.rememberSource(data)
 	return nil
 }
 
@@ -306,7 +418,7 @@ func (s *config) ReadConfig(in io.Reader) error {
 	if err := staged.readConfig(in); err != nil {
 		return errors.Wrap(err, "read staged configuration")
 	}
-	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, staged.hasEnvironment
+	s.publish(staged)
 	return nil
 }
 
@@ -314,7 +426,64 @@ func (s *config) MergeConfig(in io.Reader) error {
 	s.Lock()
 	defer s.Unlock()
 
-	return s.mergeConfig(in)
+	if !s.hasEnvironment {
+		// Distinguish a known library merge from a preceding direct mutation.
+		s.borrowedDirty = s.hasBorrowedMutation()
+		if err := s.mergeConfig(in); err != nil {
+			return err
+		}
+		for key, ref := range s.borrowed {
+			ref.snapshot = cloneEnvValue(ref.live)
+			s.borrowed[key] = ref
+		}
+		return nil
+	}
+	if err := ensureNoRawValueTrace(); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return errors.Wrap(err, "read configuration to merge")
+	}
+	// Reject file updates that would create a shape conflict with an active
+	// override before Viper can perform a raw-value diagnostic.
+	incoming := viper.New()
+	incoming.SetConfigType(s.configType)
+	if err = incoming.ReadConfig(bytes.NewReader(data)); err != nil {
+		return errors.Wrap(err, "parse configuration to merge")
+	}
+	for _, key := range incoming.AllKeys() {
+		switch s.lower.Get(key).(type) {
+		case map[string]interface{}, map[interface{}]interface{}:
+			return errors.New("cannot merge a scalar into a configuration map while an environment overlay is active")
+		}
+	}
+	// Validate only the environment-affected roots in a detached map.
+	// Incoming file data is parsed once in the validator and in each Viper
+	// below; no previous input history is replayed.
+	affected := make(map[string]interface{}, len(s.environment))
+	for key := range s.environment {
+		if value := s.lower.Get(key); value != nil {
+			affected[key] = cloneEnvValue(value)
+		}
+	}
+	validation := &config{lower: viper.New()}
+	validation.lower.SetConfigType(s.configType)
+	if err = validation.lower.MergeConfigMap(affected); err != nil {
+		return errors.Wrap(err, "stage current configuration")
+	}
+	if err = validation.lower.MergeConfig(bytes.NewReader(data)); err != nil {
+		return errors.Wrap(err, "stage file merge")
+	}
+	if err = validation.validateEnvironment(s.environment); err != nil {
+		return errors.Wrap(err, "validate retained environment configuration")
+	}
+	// All parsing and structural errors have been checked. The pinned Viper
+	// MergeConfigMap cannot fail once parsing succeeds.
+	if err = s.mergeConfig(bytes.NewReader(data)); err != nil {
+		return err
+	}
+	return s.applyEnvironment(s.environment)
 }
 
 // LoadFromDir load settings from dir, default fname is `settings.yml`
@@ -475,8 +644,7 @@ RECUR_INCLUDE_LOOP:
 		defer gutils.SilentClose(fp)
 
 		configType := strings.TrimLeft(filepath.Ext(strings.TrimSuffix(curFpath, opt.encryptedSuffix)), ".")
-		staged.v.SetConfigType(configType)
-		staged.lower.SetConfigType(configType)
+		staged.setConfigType(configType)
 		if isSettingsFileEncrypted(opt, curFpath) {
 			decrptReader, err := encrypt.NewAesReaderWrapper(fp, opt.aesKey)
 			if err != nil {
@@ -517,7 +685,7 @@ RECUR_INCLUDE_LOOP:
 		}
 	}
 
-	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, staged.hasEnvironment
+	s.publish(staged)
 
 	if opt.watchModify {
 		s.watch(opt, entryFile, cfgFiles, opts...)
@@ -610,12 +778,11 @@ func (s *config) LoadFromConfigServerWithRawYaml(url, app, profile, label, key s
 	defer s.Unlock()
 
 	staged := s.stageFileConfig()
-	staged.v.SetConfigType("yaml")
-	staged.lower.SetConfigType("yaml")
+	staged.setConfigType("yaml")
 	if err = staged.readConfig(bytes.NewReader([]byte(raw))); err != nil {
 		return errors.Wrap(err, "try to load config file got error")
 	}
-	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, staged.hasEnvironment
+	s.publish(staged)
 
 	return nil
 }
@@ -632,5 +799,15 @@ func (s *config) LoadSettings() {
 	if err := staged.v.ReadInConfig(); err != nil {
 		panic(errors.Errorf("fatal error config file: %s", err))
 	}
-	s.v, s.lower, s.hasEnvironment = staged.v, staged.lower, false
+	data, err := os.ReadFile(staged.lower.ConfigFileUsed())
+	if err != nil {
+		panic(errors.Wrap(err, "read settings snapshot"))
+	}
+	staged.configType = strings.TrimLeft(filepath.Ext(staged.lower.ConfigFileUsed()), ".")
+	staged.sources = nil
+	staged.sourceBytes, staged.sourceOverflow = 0, false
+	staged.rememberSource(data)
+	staged.environment = nil
+	staged.hasEnvironment = false
+	s.publish(staged)
 }
