@@ -62,7 +62,8 @@ func TestEnvMutableGetterIsolation(t *testing.T) {
 	require.NoError(t, c.LoadFromFile(envTestFile(t, "a:\n  child: base\n  items:\n  - value\n")))
 	prior := c.GetStringMap("a")
 	t.Setenv("REVIEW_NEW_A__CHILD", "env")
-	require.NoError(t, LoadFromEnv(c, "REVIEW_NEW"))
+	require.Error(t, LoadFromEnv(c, "REVIEW_NEW"))
+	require.NoError(t, c.LoadFromFile(envTestFile(t, "a:\n  child: base\n  items:\n  - value\n"), WithEnvPrefix("REVIEW_NEW")))
 	prior["child"] = "stale"
 	require.Equal(t, "env", c.GetString("a.child"))
 	current := c.GetStringMap("a")
@@ -95,12 +96,11 @@ func TestEnvLegacyGetterThenOrdinaryMerge(t *testing.T) {
 	require.Equal(t, "base", c.GetStringMap("a")["child"])
 	require.NoError(t, c.MergeConfig(strings.NewReader("a:\n  child: ordinary")))
 	t.Setenv("REVIEW_NEW_A__SECRET", "env")
-	require.NoError(t, LoadFromEnv(c, "REVIEW_NEW"))
+	require.Error(t, LoadFromEnv(c, "REVIEW_NEW"))
 	require.Equal(t, "ordinary", c.GetString("a.child"))
-	require.Equal(t, "env", c.GetString("a.secret"))
+	require.False(t, c.IsSet("a.secret"))
 }
-
-func TestEnvRepeatedMergeBoundedHistory(t *testing.T) {
+func TestEnvRepeatedMergePreservesPrecedence(t *testing.T) {
 	c := New()
 	t.Setenv("REVIEW_NEW_SECRET", "env")
 	require.NoError(t, c.LoadFromFile(envTestFile(t, "secret: base\n"), WithEnvPrefix("REVIEW_NEW")))
@@ -109,19 +109,14 @@ func TestEnvRepeatedMergeBoundedHistory(t *testing.T) {
 	}
 	require.Equal(t, "env", c.GetString("secret"))
 	require.Equal(t, "ordinary", c.GetString("other"))
-	raw := c.(*config)
-	require.Empty(t, raw.sources)
-	require.Zero(t, raw.sourceBytes)
-	legacy := New()
-	require.NoError(t, legacy.LoadFromFile(envTestFile(t, "a:\n  child: base\n")))
-	_ = legacy.GetStringMap("a")
-	for i := 0; i < 1000; i++ {
-		require.NoError(t, legacy.MergeConfig(strings.NewReader("other: ordinary")))
-	}
-	require.Empty(t, legacy.(*config).sources)
-	require.True(t, legacy.(*config).sourceOverflow)
-	require.Error(t, LoadFromEnv(legacy, "REVIEW_NEW"))
-	require.Equal(t, "ordinary", legacy.GetString("other"))
-	require.NoError(t, legacy.LoadFromFile(envTestFile(t, "secret: base\n"), WithEnvPrefix("REVIEW_NEW")))
-	require.Equal(t, "env", legacy.GetString("secret"))
+	require.Equal(t, "fallback", c.(*config).lower.GetString("secret"))
+}
+func TestEnvLaterMergeRejectsCrossFileDottedAlias(t *testing.T) {
+	c := New()
+	t.Setenv("REVIEW_NEW_ROOT__SECRET", "env")
+	require.NoError(t, c.LoadFromFile(envTestFile(t, "root:\n  leaf.name: prior\n"), WithEnvPrefix("REVIEW_NEW")))
+	require.Error(t, c.MergeConfig(strings.NewReader("root:\n  leaf:\n    name: next\nother: should-not-publish")))
+	require.Equal(t, "prior", c.GetString("root.leaf.name"))
+	require.Equal(t, "env", c.GetString("root.secret"))
+	require.False(t, c.IsSet("other"))
 }

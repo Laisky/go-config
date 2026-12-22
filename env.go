@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,36 +60,10 @@ func LoadFromEnv(cfg Config, prefix string) error {
 	if len(overlay) == 0 {
 		return nil
 	}
-	if s.hasBorrowedMutation() {
-		return fmt.Errorf("environment loading requires explicit Set or a fresh file load after mutating a returned configuration value")
+	if s.environment == nil && s.borrowed.Load() {
+		return fmt.Errorf("load environment before obtaining mutable configuration values, or use a fresh LoadFromFile or LoadFromDir with WithEnvPrefix")
 	}
-	if err = ensureNoRawValueTrace(); err != nil {
-		return err
-	}
-	if err = s.validateEnvironment(overlay); err != nil {
-		return err
-	}
-	if !s.hasEnvironment && len(s.borrowed) != 0 {
-		if s.sourceOverflow {
-			return fmt.Errorf("reload the configuration with WithEnvPrefix before enabling environment loading after extensive legacy file merges")
-		}
-		staged, err := s.rebuildFileConfig()
-		if err != nil {
-			return err
-		}
-		if err = staged.mergeEnvironment(overlay); err != nil {
-			return err
-		}
-		s.publish(staged)
-		return nil
-	}
-	combined := cloneEnvMap(s.environment)
-	mergeValidatedMaps(combined, overlay)
-	if err := s.applyEnvironment(overlay); err != nil {
-		return err
-	}
-	s.environment = combined
-	return nil
+	return s.mergeEnvironment(overlay)
 }
 
 func readEnvironment(prefix string, environ []string) (map[string]interface{}, error) {
@@ -390,12 +365,7 @@ func cloneEnvValue(value interface{}) interface{} {
 			cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 			iterator := rv.MapRange()
 			for iterator.Next() {
-				v := cloneEnvValue(iterator.Value().Interface())
-				if v == nil {
-					cp.SetMapIndex(iterator.Key(), reflect.Zero(rv.Type().Elem()))
-				} else {
-					cp.SetMapIndex(iterator.Key(), reflect.ValueOf(v))
-				}
+				cp.SetMapIndex(iterator.Key(), cloneReflectValue(iterator.Value()))
 			}
 			return cp.Interface()
 		case reflect.Slice:
@@ -404,10 +374,7 @@ func cloneEnvValue(value interface{}) interface{} {
 			}
 			cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 			for i := 0; i < rv.Len(); i++ {
-				v := cloneEnvValue(rv.Index(i).Interface())
-				if v != nil {
-					cp.Index(i).Set(reflect.ValueOf(v))
-				}
+				cp.Index(i).Set(cloneReflectValue(rv.Index(i)))
 			}
 			return cp.Interface()
 		default:
@@ -416,34 +383,99 @@ func cloneEnvValue(value interface{}) interface{} {
 	}
 }
 
+func cloneReflectValue(value reflect.Value) reflect.Value {
+	cloned := cloneEnvValue(value.Interface())
+	if cloned == nil {
+		return reflect.Zero(value.Type())
+	}
+	return reflect.ValueOf(cloned)
+}
+
 func (s *config) mergeEnvironment(overlay map[string]interface{}) error {
 	if len(overlay) == 0 {
 		return nil
 	}
-	if err := s.validateEnvironment(overlay); err != nil {
-		return fmt.Errorf("validate environment overlay: %w", err)
-	}
 	if err := ensureNoRawValueTrace(); err != nil {
 		return err
 	}
-	return s.applyEnvironment(overlay)
+	// Preserve the already accepted environment, including its map shape.
+	// Validate independently of flags and explicit Set.
+	previous, err := logicalEnvPaths(s.environment)
+	if err != nil {
+		return err
+	}
+	next, err := logicalEnvPaths(overlay)
+	if err != nil {
+		return err
+	}
+	for key, path := range next {
+		if old, ok := previous[key]; ok && old.isMap && !path.isMap {
+			return fmt.Errorf("environment overlay cannot replace an environment object with a scalar")
+		}
+	}
+	combined := cloneEnvMap(s.environment)
+	mergeValidatedMaps(combined, overlay)
+	if err = s.validateEnvironment(combined); err != nil {
+		return fmt.Errorf("validate environment overlay: %w", err)
+	}
+	if err = s.applyEnvironment(overlay); err != nil {
+		return err
+	}
+	s.environment = combined
+	return nil
 }
 
 func (s *config) applyEnvironment(overlay map[string]interface{}) error {
-	// Both maps have been validated against the lower-priority file layer.
-	// The pinned Viper's MergeConfigMap always returns nil after merging;
-	// keep errors contextual in case a future dependency changes that contract.
-	// Separate copies prevent shared mutable map/slice values across snapshots.
-	if err := s.lower.MergeConfigMap(cloneEnvMap(overlay)); err != nil {
-		return fmt.Errorf("merge lower environment configuration: %w", err)
-	}
+	// The pinned Viper merge method succeeds once shape is validated.
 	if err := s.v.MergeConfigMap(cloneEnvMap(overlay)); err != nil {
 		return fmt.Errorf("merge environment configuration: %w", err)
 	}
-	s.hasEnvironment = true
-	s.environment = cloneEnvMap(overlay)
-	s.sources = nil
-	s.sourceBytes, s.sourceOverflow = 0, false
+	return nil
+}
+
+// A later file merge must not overwrite or ambiguously shadow an accepted
+// environment value. Parse and validate before touching either live Viper.
+func (s *config) validateFileMerge(data []byte) error {
+	if err := ensureNoRawValueTrace(); err != nil {
+		return err
+	}
+	incoming := *s.lower
+	if err := incoming.ReadConfig(bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("parse configuration to merge: %w", err)
+	}
+	if err := (&config{lower: &incoming}).validateEnvironment(s.environment); err != nil {
+		return fmt.Errorf("validate retained environment configuration: %w", err)
+	}
+	envPaths, err := logicalEnvPaths(s.environment)
+	if err != nil {
+		return err
+	}
+	for _, key := range incoming.AllKeys() {
+		// The effective file layer also contains environment maps. Viper
+		// would log their raw values on an incompatible scalar replacement.
+		if path, ok := envPaths[key]; ok && path.isMap {
+			return fmt.Errorf("cannot merge a scalar into an environment object")
+		}
+		switch s.lower.Get(key).(type) {
+		case map[string]interface{}, map[interface{}]interface{}:
+			return fmt.Errorf("cannot merge a scalar into a configuration map while an environment overlay is active")
+		}
+	}
+	// The union of individually valid files may contain dotted aliases.
+	affected, additions := make(map[string]interface{}, len(s.environment)), make(map[string]interface{}, len(s.environment))
+	for key := range s.environment {
+		if value := s.lower.Get(key); value != nil {
+			affected[key] = cloneEnvValue(value)
+		}
+		if value := incoming.Get(key); value != nil {
+			additions[key] = value
+		}
+	}
+	mergeValidatedMaps(affected, additions)
+	mergeValidatedMaps(affected, s.environment)
+	if _, err = logicalEnvPaths(affected); err != nil {
+		return fmt.Errorf("merged configuration introduces an ambiguous path: %w", err)
+	}
 	return nil
 }
 
