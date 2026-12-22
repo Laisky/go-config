@@ -125,6 +125,9 @@ func New() Config {
 
 // BindPFlags bind pflags to settings
 func (s *config) BindPFlags(p *pflag.FlagSet) error {
+	s.Lock()
+	defer s.Unlock()
+
 	return s.v.BindPFlags(p)
 }
 
@@ -255,6 +258,7 @@ func (s *config) LoadFromDir(dirPath string, opts ...Option) error {
 
 type option struct {
 	enableInclude bool
+	envPrefix     string
 	aesKey        []byte
 	// encryptedSuffix encrypted file must end with this suffix
 	encryptedSuffix string
@@ -372,6 +376,19 @@ func (s *config) LoadFromFile(entryFile string, opts ...Option) (err error) {
 		return errors.Wrap(err, "apply options")
 	}
 
+	var envOverlay map[string]interface{}
+	if opt.envPrefix != "" {
+		envOverlay, err = readEnvironment(opt.envPrefix, os.Environ())
+		if err != nil {
+			return errors.Wrap(err, "read environment configuration")
+		}
+	}
+
+	// Keep readers from observing intermediate file/include values before
+	// the higher-priority environment overlay is applied.
+	s.Lock()
+	defer s.Unlock()
+
 	logger := log.Shared.With(
 		zap.String("file", entryFile),
 		zap.Bool("include", opt.enableInclude),
@@ -396,17 +413,17 @@ RECUR_INCLUDE_LOOP:
 				return err
 			}
 
-			if err = s.ReadConfig(decrptReader); err != nil {
+			if err = s.v.ReadConfig(decrptReader); err != nil {
 				return errors.Wrapf(err, "load encrypted config from file `%s`", curFpath)
 			}
 		} else {
-			if err = s.ReadConfig(fp); err != nil {
+			if err = s.v.ReadConfig(fp); err != nil {
 				return errors.Wrapf(err, "load config from file `%s`", curFpath)
 			}
 		}
 
 		_ = fp.Close()
-		if curFpath = s.GetString(settingsIncludeKey); curFpath == "" {
+		if curFpath = s.v.GetString(settingsIncludeKey); curFpath == "" {
 			break
 		}
 
@@ -422,6 +439,12 @@ RECUR_INCLUDE_LOOP:
 
 	if err = s.loadConfigFiles(opt, cfgFiles); err != nil {
 		return err
+	}
+
+	if envOverlay != nil {
+		if err = s.mergeEnvironment(envOverlay); err != nil {
+			return errors.Wrap(err, "apply environment configuration")
+		}
 	}
 
 	if opt.watchModify {
@@ -451,11 +474,11 @@ func (s *config) loadConfigFiles(opt *option, cfgFiles []string) (err error) {
 					return err
 				}
 
-				if err = s.MergeConfig(encryptedFp); err != nil {
+				if err = s.v.MergeConfig(encryptedFp); err != nil {
 					return errors.Wrapf(err, "merge encrypted config file `%s`", filePath)
 				}
 			} else {
-				if err = s.MergeConfig(fp); err != nil {
+				if err = s.v.MergeConfig(fp); err != nil {
 					return errors.Wrapf(err, "merge config file `%s`", filePath)
 				}
 			}
